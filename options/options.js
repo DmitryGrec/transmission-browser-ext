@@ -18,13 +18,46 @@ const $ = (id) => document.getElementById(id);
 chrome.storage.onChanged.addListener((c, area) => {
   if (area !== "sync") return;
   if (c.language) return reloadPage();
-  // Folders changed on another page or PC: take them over, or the next edit here would undo them.
-  if ((c.allowedDirs || c.defaultDir) && !saving) loadFolders();
+  takeOver();
 });
+
+// Settings changed, maybe on another page or PC: show them, or the next edit or test here would work with
+// old ones. What the user is editing right now stays.
+let outdated = false; // a change came while this page was loading or saving
+async function takeOver() {
+  outdated = true;
+  if (saving || !savedAddr) return;
+  const s = await getSettings();
+  if (saving) return;
+  outdated = false;
+  let reconnect = false;
+  for (const k of SIMPLE) {
+    if (k in pending || k === "language" || fieldValue(k) === s[k]) continue;
+    if ($(k).type === "checkbox") $(k).checked = !!s[k];
+    else $(k).value = s[k];
+    if (["username", "password", "rpcPath"].includes(k)) reconnect = true;
+  }
+  const edited = formAddr() !== savedAddr;
+  if (addrKey(s) !== savedAddr) {
+    savedAddr = addrKey(s);
+    if (!edited) {
+      showAddress(s);
+      reconnect = true;
+    }
+  }
+  updateResolved();
+  if (JSON.stringify([dirs, defaultDir]) !== JSON.stringify([s.allowedDirs || [], s.defaultDir ?? null])) showFolders(s);
+  if (!reconnect || edited) return;
+  $("welcome").hidden = !!s.url;
+  if (s.url) connect(false);
+  else $("foldersBox").disabled = true;
+}
 
 async function loadFolders() {
   const s = await getSettings();
-  if (saving) return; // edited here meanwhile
+  if (!saving) showFolders(s); // else edited here meanwhile
+}
+function showFolders(s) {
   dirs = [...(s.allowedDirs || [])];
   defaultDir = s.defaultDir ?? null;
   renderDirs();
@@ -69,14 +102,15 @@ function fill(s) {
     if (el.type === "checkbox") el.checked = !!s[k];
     else el.value = s[k];
   }
+  showAddress(s);
+  savedAddr = addrKey(s);
+  showFolders(s);
+  updateResolved();
+}
+function showAddress(s) {
   $("server").value = s.url || "";
   $("defaultProtocol").value = s.defaultProtocol;
   $("defaultPort").value = s.defaultPort;
-  savedAddr = addrKey(s);
-  dirs = [...(s.allowedDirs || [])];
-  defaultDir = s.defaultDir ?? null;
-  renderDirs();
-  updateResolved();
 }
 
 const addrKey = (s) => JSON.stringify([s.url || "", s.defaultProtocol, s.defaultPort]);
@@ -136,7 +170,7 @@ async function connect(byUser = true) {
       rpc("torrent-get", { fields: ["downloadDir"] }, { ...DEFAULTS, ...c }).then((r) => r.torrents || []).catch(() => []),
     ]);
     if (run !== connectRun) return false;
-    downloadDir = (session["download-dir"] || "").replace(/\/+$/, "");
+    downloadDir = serverPath(session["download-dir"]);
     say("connStatus", t("connectedTo", session.version || "").trim(), "ok");
     // The address row is the only part that waits for a successful test before it is saved.
     if (addrKey(c) !== savedAddr) {
@@ -160,9 +194,20 @@ async function connect(byUser = true) {
 }
 
 // ---------- allowed folders ----------
+// Without a trailing slash. Windows servers may report backslashes; elsewhere those belong to the name.
+function serverPath(p) {
+  p = p || "";
+  if (/^([a-z]:|\\\\)/i.test(p)) p = p.replace(/\\/g, "/");
+  return p.replace(/\/+$/, "");
+}
+
 function renderDirs() {
   if (!dirs.includes(defaultDir)) defaultDir = null;
   const ul = $("dirList");
+  // The rows are rebuilt: note which button has the keyboard focus, to give it back afterwards.
+  const focused = ul.contains(document.activeElement) ? document.activeElement : null;
+  const row = focused && focused.closest("li");
+  const rowIndex = [...ul.children].indexOf(row);
   ul.replaceChildren();
   if (!dirs.length) {
     const li = document.createElement("li");
@@ -172,6 +217,7 @@ function renderDirs() {
   }
   for (const d of dirs) {
     const li = document.createElement("li");
+    li.dataset.dir = d;
     const span = document.createElement("span");
     const i = document.createElement("i");
     const base = downloadDir || "download-dir";
@@ -180,6 +226,7 @@ function renderDirs() {
     span.title = d ? base + "/" + d : base;
     const rm = document.createElement("button");
     rm.type = "button";
+    rm.className = "rm";
     rm.textContent = "✕";
     rm.title = t("remove");
     rm.setAttribute("aria-label", `${t("remove")}: ${span.title}`);
@@ -187,6 +234,10 @@ function renderDirs() {
     li.append(span, defaultButton(document.createElement("button"), d), rm);
     ul.append(li);
   }
+  if (!row) return;
+  const same = [...ul.children].find((li) => li.dataset.dir === row.dataset.dir);
+  const next = same || ul.children[Math.min(rowIndex, ul.children.length - 1)];
+  (next.querySelector(same && focused.classList.contains("def") ? ".def" : ".rm") || $("newDir")).focus();
 }
 
 // "Default" toggle shown right of a folder; d is "" for download-dir itself.
@@ -219,7 +270,7 @@ function addDir(value) {
 function showSuggestions(paths) {
   const subs = new Set();
   for (const p of paths) {
-    const d = (p || "").replace(/\/+$/, "");
+    const d = serverPath(p);
     if (downloadDir && d.startsWith(downloadDir + "/")) subs.add(d.slice(downloadDir.length + 1));
   }
   const box = $("suggest");
@@ -246,6 +297,7 @@ async function save(values) {
     return false;
   } finally {
     saving--;
+    if (outdated) takeOver();
   }
   say("status", t("saved"), "ok");
   statusTimer = setTimeout(() => say("status", t("autosaveNote"), "muted"), 1500);
@@ -298,6 +350,7 @@ $("server").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.prev
 getSettings().then((s) => {
   fill(s);
   restoreAddress();
+  if (outdated) takeOver();
   if (s.url && formAddr() !== savedAddr) {
     $("foldersBox").disabled = true; // an untested address waits for Test connection
   } else if (!s.url) {

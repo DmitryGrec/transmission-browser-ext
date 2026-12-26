@@ -80,7 +80,8 @@ lib/               shared ES modules (RPC client, i18n, bencode parser)
 ## Notes
 - On install Edge warns that the extension can "read and change all your data on all websites".
   That's needed to spot torrent links on any page and to download `.torrent` files from any site;
-  the extension only sends data to your Transmission server. See [PRIVACY.md](PRIVACY.md).
+  the extension only talks to your Transmission server and, when you add a `.torrent` link, to the site
+  hosting that file. See [PRIVACY.md](PRIVACY.md).
 - Settings, including the server password, are kept in Edge's synced extension storage, so they follow
   your Edge profile to other PCs. Use `https` if the server is reachable from outside your home
   network: with plain `http` the password travels unencrypted.

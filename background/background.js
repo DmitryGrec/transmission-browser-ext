@@ -4,31 +4,31 @@ import { t, ready, loadLanguage } from "../lib/i18n.js";
 
 const ALARM = "badge-refresh";
 
+function setBadge(text, title, color) {
+  return Promise.all([
+    color && chrome.action.setBadgeBackgroundColor({ color }),
+    chrome.action.setBadgeText({ text }),
+    chrome.action.setTitle({ title }),
+  ]);
+}
+
+let badgeRun = 0;
 async function updateBadge() {
+  const run = ++badgeRun; // a slow answer must not overwrite the badge of a newer run
   await ready;
   const s = await getSettings();
-  if (!s.url) {
-    await chrome.action.setBadgeBackgroundColor({ color: "#777" });
-    await chrome.action.setBadgeText({ text: "?" });
-    await chrome.action.setTitle({ title: t("badgeNotSetUp") });
-    return;
-  }
-  if (!s.badge) {
-    await chrome.action.setBadgeText({ text: "" });
-    await chrome.action.setTitle({ title: t("actionTitle") });
-    return;
-  }
+  if (run !== badgeRun) return;
+  if (!s.url) return setBadge("?", t("badgeNotSetUp"), "#777");
+  if (!s.badge) return setBadge("", t("actionTitle"));
   try {
     const torrents = await getTorrents(s);
+    if (run !== badgeRun) return;
     const downloading = torrents.filter((t) => t.status === 4).length;
     const errors = torrents.some((t) => t.error);
-    await chrome.action.setBadgeBackgroundColor({ color: errors ? "#c62828" : "#2e7d32" });
-    await chrome.action.setBadgeText({ text: downloading ? String(downloading) : errors ? "!" : "" });
-    await chrome.action.setTitle({ title: t("badgeSummary", downloading, torrents.length) });
+    await setBadge(downloading ? String(downloading) : errors ? "!" : "",
+      t("badgeSummary", downloading, torrents.length), errors ? "#c62828" : "#2e7d32");
   } catch (e) {
-    await chrome.action.setBadgeBackgroundColor({ color: "#777" });
-    await chrome.action.setBadgeText({ text: "!" });
-    await chrome.action.setTitle({ title: t("badgeError", e.message) });
+    if (run === badgeRun) await setBadge("!", t("badgeError", e.message), "#777");
   }
 }
 
@@ -127,9 +127,6 @@ async function tabForReferrer(referrer, incognito) {
 const looksLikeTorrent = (item) =>
   item.mime === "application/x-bittorrent" || /\.torrent$/i.test(item.filename || "") || /\.torrent(\?|$)/i.test(item.finalUrl || item.url || "");
 
-const bypass = new Map(); // url -> expiry time, for Ctrl+clicked links
-const bypassed = (u) => [...bypass].some(([url, until]) => url === u && until > Date.now());
-
 // While the add dialog handles a caught download, Edge's own download bubble is hidden so the user
 // only sees the dialog. It comes back once those downloads are erased (the dialog does that), or
 // after a safety alarm, since a hidden download UI would otherwise affect every download.
@@ -140,6 +137,21 @@ async function hiddenDownloads() {
 // Two downloads can start together: run read-modify-write updates of session storage one at a time.
 let queue = Promise.resolve();
 const locked = (fn) => (queue = queue.then(fn, fn));
+
+// Ctrl/Shift/Alt+clicked links, [url, expiry time]. In session storage, because the worker can be
+// suspended while a slow site prepares the download.
+const BYPASS_MS = 60_000;
+const withoutHash = (u) => (u || "").split("#")[0];
+const liveBypass = async () =>
+  (await chrome.storage.session.get({ bypass: [] })).bypass.filter(([, until]) => until > Date.now());
+const addBypass = (url) => locked(async () => {
+  const entry = [withoutHash(url), Date.now() + BYPASS_MS];
+  await chrome.storage.session.set({ bypass: [...(await liveBypass()), entry].slice(-20) });
+}).catch(() => {});
+const bypassed = (item) => locked(async () => {
+  const urls = [withoutHash(item.url), withoutHash(item.finalUrl)];
+  return (await liveBypass()).some(([url]) => urls.includes(url));
+}).catch(() => false);
 
 const hideDownloadUi = (id) => locked(async () => {
   try { await chrome.downloads.setUiOptions({ enabled: false }); } catch { return; }
@@ -178,25 +190,36 @@ const claimDownload = (id) => locked(async () => {
   return true;
 });
 
+// Downloads seen starting just now. Their name may only be known once the user has answered Edge's save
+// prompt, however long that takes.
+const rememberNew = (id) => locked(async () => {
+  const { newDownloads } = await chrome.storage.session.get({ newDownloads: [] });
+  await chrome.storage.session.set({ newDownloads: [...newDownloads, id].slice(-50) });
+}).catch(() => {});
+const isNew = (id) => locked(async () =>
+  (await chrome.storage.session.get({ newDownloads: [] })).newDownloads.includes(id)).catch(() => false);
+
 chrome.downloads.onCreated.addListener((item) => {
-  if (item.state === "in_progress") catchDownload(item);
+  if (item.state !== "in_progress" || !isRecent(item)) return;
+  rememberNew(item.id);
+  catchDownload(item);
 });
 // The file name often comes later: links like download.php?id=123 may be sent as a generic
 // application/octet-stream and only the Content-Disposition name says .torrent.
 chrome.downloads.onChanged.addListener(async (delta) => {
   if (!/\.torrent$/i.test((delta.filename && delta.filename.current) || "")) return;
   const [item] = await chrome.downloads.search({ id: delta.id });
-  if (item && item.state !== "interrupted") catchDownload(item);
+  if (!item || item.state === "interrupted") return;
+  if (isRecent(item) || (await isNew(item.id))) catchDownload(item);
 });
 
 async function catchDownload(item) {
-  if (bypassed(item.url) || bypassed(item.finalUrl)) {
-    // Remember it by id: the worker may be suspended, losing `bypass`, before the file name arrives.
+  if (await bypassed(item)) {
+    // Remember it by id: the bypass may expire before the file name arrives.
     await claimDownload(item.id);
     return;
   }
   if (!looksLikeTorrent(item) || item.byExtensionId === chrome.runtime.id) return;
-  if (!isRecent(item)) return;
   if (!/^https?:/i.test(item.finalUrl || item.url)) return;
   if (!(await getSettings()).interceptDownloads) return;
   if (!(await claimDownload(item.id))) return;
@@ -267,11 +290,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     getSettings().then((s) => sendResponse(s.interceptClicks), () => sendResponse(true));
     return true; // answered asynchronously
   }
-  else if (msg.type === "bypass" && linkUrl(msg.url)) {
-    const now = Date.now();
-    for (const [u, until] of bypass) if (until <= now) bypass.delete(u);
-    bypass.set(msg.url, now + 60000);
-  } else if (msg.type === "add-torrent" && linkUrl(msg.url)) {
+  else if (msg.type === "bypass" && linkUrl(msg.url)) addBypass(msg.url);
+  else if (msg.type === "add-torrent" && linkUrl(msg.url)) {
     if (msg.data != null && (typeof msg.data !== "string" || msg.data.length > MAX_TORRENT_B64)) msg.data = null;
     openAddDialog({
       url: msg.url,

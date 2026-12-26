@@ -54,7 +54,7 @@ const scenes = {
        li: ["HTTP or HTTPS, custom port and login", "Folder suggestions from your server", "Nothing can be saved outside download-dir", "Settings sync across your PCs"],
        frame: `<div class="win"><div class="bar"><img src="${ICON}">Transmission Remote – Settings</div><iframe src="/options/options.html" width="640" height="640" style="zoom:.95"></iframe></div>` },
   4: { h: "Private by design. <em>Speaks your language.</em>",
-       p: "No accounts, no analytics, no ads. The extension only talks to your own Transmission server.",
+       p: "No accounts, no analytics, no ads. The extension only talks to your own server and the sites your .torrent files come from.",
        li: ["English, Deutsch, Español, Français", "Português (Brasil), Русский, 简体中文", "Follows Edge's light and dark theme", "Free, no account needed"],
        frame: `<div class="win" style="background:#1f1f1f"><iframe src="/popup/popup.html?lang=${q.get("lang") || "de"}" width="440" height="520"></iframe></div>` },
 };

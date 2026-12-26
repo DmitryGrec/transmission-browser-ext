@@ -27,7 +27,7 @@ already received.
 ## 3. Create the submission
 
 Partner Center → Microsoft Edge → **Create new extension** → upload
-`dist/transmission-edge-1.0.1.zip`. Then fill in each page:
+`dist/transmission-edge-<version>.zip`. Then fill in each page:
 
 - **Availability**: Visibility *Public*, Markets *all*.
 - **Properties**: use the table at the top of `LISTING.md`.
@@ -41,7 +41,7 @@ Review usually takes up to 7 business days. Partner Center emails the result.
 ### Notes for certification (paste as is)
 
 ```
-Transmission Remote is a remote control for a Transmission BitTorrent server (https://transmissionbt.com) that the user runs themselves (home server, NAS or seedbox). It has no backend of its own and sends data only to the server address the user enters.
+Transmission Remote is a remote control for a Transmission BitTorrent server (https://transmissionbt.com) that the user runs themselves (home server, NAS or seedbox). It has no backend of its own and talks only to the server address the user enters and, to get a .torrent file the user adds, to the site hosting that file.
 
 HOW TO TEST
 1. Start a Transmission server, for example with Docker:

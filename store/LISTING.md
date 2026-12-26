@@ -17,14 +17,14 @@ language. The name and short description come from the package (`_locales/*/mess
 **Single purpose description**
 
 ```
-Remote control for the user's own Transmission BitTorrent server. The extension shows the torrents on that server (progress, speed, status) and lets the user start, pause and remove them, and it sends .torrent files and magnet links the user clicks in the browser to that server, with a choice of file list and download folder. All features serve this one purpose: managing and adding torrents on the user's Transmission server from Edge. It has no other functions, collects no data and talks only to the server address the user enters.
+Remote control for the user's own Transmission BitTorrent server. The extension shows the torrents on that server (progress, speed, status) and lets the user start, pause and remove them, and it sends .torrent files and magnet links the user clicks in the browser to that server, with a choice of file list and download folder. All features serve this one purpose: managing and adding torrents on the user's Transmission server from Edge. It has no other functions, collects no data and talks only to the server address the user enters and, to get a .torrent file the user adds, to the site hosting that file.
 ```
 
 **Permission justifications**
 
 | Permission | Justification |
 |---|---|
-| storage | Stores the settings the user enters on the options page (Transmission server address, username, password, allowed download folders, on/off switches) in chrome.storage.sync so they follow the user's Edge profile, the last used download folders in chrome.storage.local, and, in chrome.storage.session, the Transmission RPC session id and the pending "Add torrent" request passed from the background worker to the add dialog. Nothing is sent anywhere except the user's own Transmission server. |
+| storage | Stores the settings the user enters on the options page (Transmission server address, username, password, allowed download folders, on/off switches) in chrome.storage.sync so they follow the user's Edge profile, the last used download folders in chrome.storage.local, and, in chrome.storage.session, the Transmission RPC session id and the pending "Add torrent" request passed from the background worker to the add dialog, ids of recent downloads, and links the user Ctrl/Shift/Alt+clicked in the last minute, so that their downloads are left alone. None of this is sent anywhere except to the user's own Transmission server. |
 | alarms | Refreshes the toolbar badge (number of active downloads, error state) once a minute, and runs a 3-minute safety timer that turns Edge's download bubble back on if the add dialog is closed unexpectedly. |
 | contextMenus | Adds an "Add to Transmission…" item to the right-click menu, shown only on links to .torrent files. |
 | downloads | When Edge starts downloading a .torrent file, the extension opens its add dialog for that file, reads the downloaded copy and deletes it afterwards so no leftover file stays in the Downloads folder. Also used by the dialog's "Download in browser" fallback button. |
@@ -76,7 +76,7 @@ SAFE FOLDERS
 You decide which folders inside Transmission's download folder torrents may be saved to. The add dialog only offers those, so nothing ends up anywhere else on your server.
 
 PRIVATE
-No account, no analytics, no ads. The extension talks only to your own Transmission server. Settings sync between your PCs through your Edge profile.
+No account, no analytics, no ads. The extension talks only to your own Transmission server and, when you add a .torrent link, to the site hosting that file. Settings sync between your PCs through your Edge profile.
 
 7 LANGUAGES
 English, Deutsch, Español, Français, Português (Brasil), Русский, 简体中文. Light and dark theme.
@@ -119,7 +119,7 @@ SICHERE ORDNER
 Sie legen fest, in welche Ordner innerhalb des Transmission-Download-Ordners gespeichert werden darf. Der Dialog bietet nur diese an.
 
 PRIVAT
-Kein Konto, keine Analyse, keine Werbung. Die Erweiterung kommuniziert nur mit Ihrem eigenen Transmission-Server. Einstellungen werden über Ihr Edge-Profil zwischen Ihren PCs synchronisiert.
+Kein Konto, keine Analyse, keine Werbung. Die Erweiterung kommuniziert nur mit Ihrem eigenen Transmission-Server und, wenn Sie einen .torrent-Link hinzufügen, mit der Website, auf der die Datei liegt. Einstellungen werden über Ihr Edge-Profil zwischen Ihren PCs synchronisiert.
 
 EINRICHTUNG
 Serveradresse eingeben (z. B. 192.168.1.10), bei Bedarf Benutzername und Passwort, dann „Verbindung testen“. Erfordert einen Transmission-Server mit aktiviertem Fernzugriff (RPC).
@@ -156,7 +156,7 @@ CARPETAS SEGURAS
 Tú decides en qué carpetas dentro de la carpeta de descargas de Transmission se pueden guardar torrents. El diálogo solo ofrece esas.
 
 PRIVADO
-Sin cuenta, sin analíticas, sin anuncios. La extensión solo se comunica con tu propio servidor Transmission.
+Sin cuenta, sin analíticas, sin anuncios. La extensión solo se comunica con tu propio servidor Transmission y, cuando añades un enlace .torrent, con el sitio que aloja ese archivo.
 
 CONFIGURACIÓN
 Escribe la dirección del servidor (por ejemplo 192.168.1.10), usuario y contraseña si los usas, y pulsa «Probar conexión». Requiere un servidor Transmission con el acceso remoto (RPC) activado.
@@ -193,7 +193,7 @@ DOSSIERS SÛRS
 Vous choisissez les dossiers, à l'intérieur du dossier de téléchargement de Transmission, où les torrents peuvent être enregistrés. La fenêtre d'ajout ne propose que ceux-là.
 
 PRIVÉ
-Aucun compte, aucune statistique, aucune publicité. L'extension ne communique qu'avec votre propre serveur Transmission.
+Aucun compte, aucune statistique, aucune publicité. L'extension ne communique qu'avec votre propre serveur Transmission et, lorsque vous ajoutez un lien .torrent, avec le site qui héberge ce fichier.
 
 CONFIGURATION
 Saisissez l'adresse du serveur (par exemple 192.168.1.10), un identifiant et un mot de passe si besoin, puis « Tester la connexion ». Nécessite un serveur Transmission avec l'accès à distance (RPC) activé.
@@ -230,7 +230,7 @@ PASTAS SEGURAS
 Você decide em quais pastas, dentro da pasta de download do Transmission, os torrents podem ser salvos. A janela de adicionar só oferece essas.
 
 PRIVADO
-Sem conta, sem análises, sem anúncios. A extensão se comunica apenas com o seu próprio servidor Transmission.
+Sem conta, sem análises, sem anúncios. A extensão se comunica apenas com o seu próprio servidor Transmission e, quando você adiciona um link .torrent, com o site que hospeda esse arquivo.
 
 CONFIGURAÇÃO
 Digite o endereço do servidor (por exemplo 192.168.1.10), usuário e senha se houver, e clique em "Testar conexão". Requer um servidor Transmission com acesso remoto (RPC) ativado.
@@ -267,7 +267,7 @@ Transmission Remote выводит ваш сервер Transmission на пан�
 Вы сами выбираете, в какие папки внутри папки загрузок Transmission можно сохранять торренты. Окно добавления предлагает только их.
 
 КОНФИДЕНЦИАЛЬНО
-Без регистрации, аналитики и рекламы. Расширение общается только с вашим собственным сервером Transmission.
+Без регистрации, аналитики и рекламы. Расширение общается только с вашим собственным сервером Transmission и, когда вы добавляете ссылку на .torrent, с сайтом, где лежит этот файл.
 
 НАСТРОЙКА
 Введите адрес сервера (например, 192.168.1.10), логин и пароль, если они есть, и нажмите «Проверить подключение». Нужен сервер Transmission с включённым удалённым доступом (RPC).
@@ -304,7 +304,7 @@ Transmission Remote 把你的 Transmission BitTorrent 服务器放进 Edge 工�
 由你决定种子可以保存到 Transmission 下载目录中的哪些文件夹，添加窗口只提供这些文件夹。
 
 注重隐私
-无需账号，没有统计，没有广告。扩展只与你自己的 Transmission 服务器通信。
+无需账号，没有统计，没有广告。扩展只与你自己的 Transmission 服务器通信；添加 .torrent 链接时，还会访问存放该文件的网站。
 
 设置
 输入服务器地址（例如 192.168.1.10），如有需要填写用户名和密码，然后点击“测试连接”。需要开启远程访问（RPC）的 Transmission 服务器。

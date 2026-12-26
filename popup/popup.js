@@ -138,7 +138,12 @@ function fillRow(li, t) {
   li.querySelector(".confirm").hidden = !confirming.has(t.hashString);
 }
 
+let shownMessage;
 function showMessage(text, isError = false, withSettings = false) {
+  // Every failed poll gets here: keep the same message, or its button would lose focus and clicks.
+  const message = JSON.stringify([text, isError, withSettings]);
+  if (!msg.hidden && message === shownMessage) return;
+  shownMessage = message;
   msg.hidden = false;
   msg.className = isError ? "error" : "";
   msg.textContent = text;
@@ -167,6 +172,7 @@ async function refresh() {
     if (run !== latest) return;
     torrents = [];
     loaded = false;
+    render(); // speeds and filter counts
     list.replaceChildren();
     showMessage(e.message, true, e.kind !== "rpc");
   }

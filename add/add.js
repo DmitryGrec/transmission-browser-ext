@@ -89,14 +89,25 @@ async function fileAccess() {
 const TRANSIENT_DANGER = ["safe", "accepted", "asyncScanning", "asyncLocalPasswordScanning", "deepScannedSafe", "allowlistedByPolicy"];
 const needsUser = (item) => item.paused || (item.danger && !TRANSIENT_DANGER.includes(item.danger));
 
+let waitingText = ""; // the last "Edge is waiting for you" message
 function showWaiting(text) {
-  $("loading").textContent = text;
-  if (!$("form").hidden) say(text);
+  $("loading").textContent = waitingText = text;
+  if (!$("form").hidden && !submitting) say(text);
+}
+
+// Once the torrent is known or added, nobody waits for Edge's download any more, and its erased entry
+// must not be reported as an error.
+let watcher = new AbortController();
+function stopWatching() {
+  watcher.abort();
+  watcher = new AbortController();
 }
 
 // Listens for changes *and* polls: a .torrent is tiny and often finishes between a state check and
 // adding a listener, so relying on onChanged alone sometimes waits forever.
+// Rejects with an AbortError after stopWatching().
 function waitForDownload(id, timeoutMs = 60000) {
+  const { signal } = watcher;
   const started = Date.now();
   let stuckSince = 0;
   let warned = false;
@@ -109,10 +120,12 @@ function waitForDownload(id, timeoutMs = 60000) {
       chrome.downloads.onChanged.removeListener(onChange);
       fn(v);
     };
+    signal.addEventListener("abort", () => stop(reject, signal.reason));
     const check = async () => {
       if (finished) return;
       let item;
       try { [item] = await chrome.downloads.search({ id }); } catch (e) { return stop(reject, e); }
+      if (finished) return;
       if (!item) return stop(reject, new Error(t("errDownloadGone")));
       if (item.state === "complete") return stop(resolve, item);
       if (item.state === "interrupted") return stop(reject, new Error(t("errEdgeFailed", item.error || t("interrupted"))));
@@ -214,14 +227,14 @@ async function offerDownloadedFile(id) {
     $("openNormally").hidden = true;
     return true;
   } catch (e) {
-    say(e.message, "err");
+    if (e.name !== "AbortError" && !submitting) say(e.message, "err");
     return false;
   }
 }
 
-async function downloadInBrowser(url, referrer) {
+// Goes out with the site's cookies but no Referer: Edge neither accepts one here nor applies header rules.
+async function downloadInBrowser(url) {
   $("openNormally").disabled = true;
-  const removeRule = await addHeaderRule(url, referrer);
   try {
     // This dialog handles the file; tell the download catcher not to open another one for it.
     await chrome.runtime.sendMessage({ type: "bypass", url }).catch(() => {});
@@ -234,9 +247,8 @@ async function downloadInBrowser(url, referrer) {
       clearStatus();
     }
   } catch (e) {
-    say(e.message, "err");
+    if (e.name !== "AbortError" && !submitting) say(e.message, "err");
   } finally {
-    removeRule();
     $("openNormally").disabled = false;
   }
 }
@@ -244,6 +256,7 @@ async function downloadInBrowser(url, referrer) {
 function showTorrent(raw) {
   meta = parseTorrent(raw);
   metainfo = toBase64(raw);
+  stopWatching();
   markRead().catch(() => {});
   $("facts").replaceChildren();
   $("files").replaceChildren();
@@ -282,11 +295,31 @@ function showFiles(files) {
   updateSelection();
 }
 
+// Size of the ticked files, or of the whole torrent when there is no file list (magnet links).
+function selectedSize() {
+  const boxes = [...$("files").querySelectorAll("input")];
+  if (!boxes.length) return meta.totalSize || 0;
+  return boxes.reduce((a, b) => a + (b.checked ? meta.files[b.dataset.i].length : 0), 0);
+}
+
+// Transmission 4.0 leaves empty files out of its file list, so there they don't count in the numbering.
+function unwantedIndexes() {
+  const skipEmpty = /^4\.0\./.test(serverVersion);
+  const unwanted = [];
+  let index = 0;
+  for (const b of $("files").querySelectorAll("input")) {
+    if (skipEmpty && !meta.files[b.dataset.i].length) continue;
+    if (!b.checked) unwanted.push(index);
+    index++;
+  }
+  return unwanted;
+}
+
 function updateSelection() {
   const boxes = [...$("files").querySelectorAll("input")];
   const on = boxes.filter((b) => b.checked);
-  const size = on.reduce((a, b) => a + meta.files[b.dataset.i].length, 0);
-  $("selSize").textContent = t("selection", on.length, boxes.length, bytes(size));
+  $("selSize").textContent = t("selection", on.length, boxes.length, bytes(selectedSize()));
+  showFree();
   $("allFiles").checked = on.length === boxes.length;
   $("allFiles").indeterminate = on.length > 0 && on.length < boxes.length;
   updateAdd();
@@ -299,6 +332,7 @@ function updateAdd() {
 }
 
 let baseDir = "";
+let serverVersion = "";
 let allowed = []; // allowed subfolders ("" = download-dir itself)
 let dirsLoaded = false; // the server answered and at least one folder is allowed
 let submitting = false;
@@ -335,7 +369,7 @@ async function connect() {
   if (run !== connectRun) return;
   if (!isConfigured(settings)) return needSetup(t("setupFirst"));
   try {
-    const session = await rpc("session-get", { fields: ["download-dir"] }, settings);
+    const session = await rpc("session-get", { fields: ["download-dir", "version"] }, settings);
     const { recentSubdirs } = await chrome.storage.local.get({ recentSubdirs: [] });
     if (run !== connectRun) return;
     loadDirs(session, recentSubdirs);
@@ -356,6 +390,7 @@ function clearStatus() {
 function loadDirs(session, recentSubdirs) {
   const chosen = $("dir").options.length ? $("dir").value : undefined; // keep the choice on a reload
   baseDir = session["download-dir"] || "";
+  serverVersion = session.version || "";
   if (!baseDir) throw new Error(t("errNoDownloadDir"));
   allowed = [];
   for (const d of settings.allowedDirs) {
@@ -382,6 +417,12 @@ function loadDirs(session, recentSubdirs) {
   checkFree();
 }
 
+let freeBytes = null; // free space in the chosen folder, null = unknown
+function showFree() {
+  $("free").textContent = freeBytes == null ? ""
+    : t(freeBytes < selectedSize() ? "freeSpaceLow" : "freeSpace", bytes(freeBytes));
+}
+
 let freeRun = 0;
 async function checkFree() {
   const run = ++freeRun; // only the latest folder's answer counts
@@ -391,12 +432,13 @@ async function checkFree() {
     try {
       const r = await rpc("free-space", { path }, settings);
       if (run !== freeRun) return;
-      const low = meta.totalSize && r["size-bytes"] < meta.totalSize;
-      $("free").textContent = t(low ? "freeSpaceLow" : "freeSpace", bytes(r["size-bytes"]));
-      return;
+      freeBytes = r["size-bytes"];
+      return showFree();
     } catch {}
   }
-  if (run === freeRun) $("free").textContent = "";
+  if (run !== freeRun) return;
+  freeBytes = null;
+  showFree();
 }
 
 async function submit(ev) {
@@ -407,8 +449,7 @@ async function submit(ev) {
   const args = { "download-dir": joinBase(sub), paused: !$("start").checked };
   if (metainfo) args.metainfo = metainfo;
   else args.filename = job.url;
-  const boxes = [...$("files").querySelectorAll("input")];
-  const unwanted = boxes.filter((b) => !b.checked).map((b) => Number(b.dataset.i));
+  const unwanted = unwantedIndexes();
   if (unwanted.length) args["files-unwanted"] = unwanted;
 
   submitting = true;
@@ -422,6 +463,7 @@ async function submit(ev) {
       recentSubdirs: [sub, ...recentSubdirs.filter((d) => d !== sub)].slice(0, 8),
     });
     chrome.runtime.sendMessage("refresh-badge").catch(() => {});
+    stopWatching();
     discardDownload(job.downloadId); // the .torrent Edge saved is no longer needed
     if (r["torrent-duplicate"]) say(t("alreadyAdded"), "ok");
     else say(t("added"), "ok");
@@ -471,12 +513,15 @@ async function submit(ev) {
     $("fallbackMsg").textContent = e.message + ".";
     $("fallback").hidden = false;
     $("openNormally").hidden = job.incognito; // it would download with the normal profile
-    $("openNormally").onclick = () => downloadInBrowser(job.url, job.referrer);
+    $("openNormally").onclick = () => downloadInBrowser(job.url);
     if (!(await fileAccess())) {
       $("fileAccessHint").hidden = false;
       $("openExtSettings").onclick = () => chrome.tabs.create({ url: `edge://extensions/?id=${chrome.runtime.id}` });
     }
-    if (job.downloadId != null) offerDownloadedFile(job.downloadId);
+    if (job.downloadId != null) offerDownloadedFile(job.downloadId).then((saved) => {
+      // The user has answered Edge: end the message that asked for it.
+      if (saved && !submitting && waitingText && $("status").textContent === waitingText) clearStatus();
+    });
     $("pickFile").onchange = async (ev) => {
       const f = ev.target.files[0];
       if (!f) return;

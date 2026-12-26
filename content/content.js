@@ -53,15 +53,16 @@
       // isTrusted: ignore clicks the page fakes with element.click() / dispatchEvent, so a site can't
       // pop up the add dialog (or set a bypass) on its own. chrome.runtime.id is gone after the
       // extension was reloaded; then leave the click to the browser instead of swallowing it.
-      if (enabled === false || !ev.isTrusted || ev.button !== 0 || !chrome.runtime?.id) return;
+      if (!ev.isTrusted || ev.button !== 0 || !chrome.runtime?.id) return;
       const a = ev.target.closest && ev.target.closest("a[href]");
-      const link = torrentLink(a);
-      if (!link) return;
       if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) {
-        // Let the browser handle it, and tell the download catcher to leave this one alone.
-        chrome.runtime.sendMessage({ type: "bypass", url: link.url }).catch(() => {});
+        // Let the browser handle it, and tell the download catcher to leave this one alone. For any web
+        // link, since download.php?id=123 may turn out to be a torrent too.
+        if (a && /^https?:/.test(a.protocol)) chrome.runtime.sendMessage({ type: "bypass", url: a.href }).catch(() => {});
         return;
       }
+      const link = torrentLink(a);
+      if (!link || enabled === false) return;
       ev.preventDefault();
       ev.stopImmediatePropagation();
       if (enabled === undefined) {

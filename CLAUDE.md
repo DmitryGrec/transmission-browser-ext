@@ -53,7 +53,8 @@ Entry points (all wired in `manifest.json`):
 - `content.js`: injected into every page and frame at `document_start`. Not a module, so it cannot import
   `rpc.js`. Intercepts left-clicks on `magnet:` and `*.torrent` links. For `.torrent` it tries a
   same-origin `fetch` with page cookies and sends the base64 bytes along. Ctrl/Shift/Alt/Meta-click sends
-  a `bypass` message so the download catcher leaves that URL alone for 60 s.
+  a `bypass` message (for any web link, even with click interception off) so the download catcher leaves
+  that URL alone for 60 s.
 - `popup.html/js`: torrent list with filters and start/pause/remove. Polls `torrent-get` every
   `refreshSeconds` (fixed at 3 in `DEFAULTS`, not shown in the options page). Rows are reused by torrent id so open delete confirmations survive refreshes.
 - `options.html/js`: server connection, and the allowed download folders. "Test connection" requests the host
@@ -101,7 +102,8 @@ Shared modules:
   If all of these fail, the dialog shows where Edge saved the file and offers a file picker, "Download in
   browser" and a link to turn on file access. Pressing Add sends the URL instead (`filename` rather than
   `metainfo`), so Transmission fetches it itself. Edge's copy is deleted (`discardDownload()`) after the
-  torrent is added or cancelled, not when it is read, in case adding fails. If the window is closed with
+  torrent is added or cancelled, not when it is read, in case adding fails.
+  Transmission 4.0.x leaves empty files out of its file list, so `unwantedIndexes()` numbers files by server version. If the window is closed with
   its ✕, `background.js` deletes the copy, but only when the dialog had read the torrent (`read-<windowId>`).
 - **RPC session handshake**: Transmission answers 409 with `X-Transmission-Session-Id`. `rpc()` caches it in
   `chrome.storage.session` (`sid`) and retries once. Errors are `RpcError` with a `kind`
@@ -121,7 +123,8 @@ folder handling.
 - Settings: add new ones to `DEFAULTS` in `rpc.js`. Simple form fields are autosaved through the `SIMPLE`
   list and `fieldValue()` in `options.js`.
 - Other storage keys outside `DEFAULTS`: `recentSubdirs` (local, the last folders used, the first one is
-  preselected unless the `defaultDir` setting names an allowed folder; `null` means "last used"); `sid`, `add-*` job keys, and `win-*`/`read-*` download ids per dialog window (session).
+  preselected unless the `defaultDir` setting names an allowed folder; `null` means "last used"); `sid`, `add-*` job keys, and `win-*`/`read-*` download ids per dialog window,
+  `bypass` (links to leave alone), `newDownloads` and `caughtDownloads` (session).
 - Messages to the background: the string `"refresh-badge"`, and objects `{type: "bypass"}`,
   `{type: "add-torrent"}`, `{type: "show-download-ui"}` and `{type: "intercept-clicks"}` (answers the setting).
 - Content scripts cannot read settings: `background.js` limits `storage.sync`/`local` to trusted contexts,

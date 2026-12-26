@@ -12,6 +12,8 @@ yourself. It has no server of its own, no analytics, no ads and no tracking.
 - **A Transmission session id**, kept only until the browser closes.
 - **The torrent you are adding** (link, page address and `.torrent` content), kept in memory only until the
   add dialog has opened.
+- **Links you Ctrl/Shift/Alt+click, and ids of recent downloads**, kept in memory only, until the browser
+  closes at the latest. A link counts for one minute, so that its download is left to the browser.
 
 You can delete all of it by removing the extension.
 
