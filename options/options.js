@@ -16,8 +16,37 @@ const $ = (id) => document.getElementById(id);
 }
 // A new language takes effect by reloading the page (the background worker reloads its own copy).
 chrome.storage.onChanged.addListener((c, area) => {
-  if (area === "sync" && c.language) location.reload();
+  if (area !== "sync") return;
+  if (c.language) return reloadPage();
+  // Folders changed on another page or PC: take them over, or the next edit here would undo them.
+  if ((c.allowedDirs || c.defaultDir) && !saving) loadFolders();
 });
+
+async function loadFolders() {
+  const s = await getSettings();
+  if (saving) return; // edited here meanwhile
+  dirs = [...(s.allowedDirs || [])];
+  defaultDir = s.defaultDir ?? null;
+  renderDirs();
+}
+
+// The address row is only saved by a successful test, so carry an untested one over the reload. An
+// unedited row is left out: the stored address may be newer (synced from another PC).
+const ADDRESS = ["server", "defaultProtocol", "defaultPort"];
+async function reloadPage() {
+  await flushPending();
+  if (savedAddr && formAddr() !== savedAddr) {
+    sessionStorage.setItem("address", JSON.stringify(ADDRESS.map((id) => $(id).value)));
+  }
+  location.reload();
+}
+function restoreAddress() {
+  const kept = sessionStorage.getItem("address");
+  sessionStorage.removeItem("address");
+  if (!kept) return;
+  JSON.parse(kept).forEach((v, i) => ($(ADDRESS[i]).value = v));
+  updateResolved();
+}
 
 // Autosaved fields. The address row (defaultProtocol, server, defaultPort) is saved by Test connection.
 const SIMPLE = ["username", "password", "rpcPath", "webPath",
@@ -25,7 +54,7 @@ const SIMPLE = ["username", "password", "rpcPath", "webPath",
 
 let dirs = [];          // allowed subfolders
 let downloadDir = "";   // reported by the server
-let savedAddr = "";     // address row currently in storage, see addrKey()
+let savedAddr = "";     // address row currently in storage, see addrKey(); "" until the form is filled
 let defaultDir = null; // preselected folder ("" = download-dir), null = last used
 
 function say(el, text, cls = "") {
@@ -51,6 +80,7 @@ function fill(s) {
 }
 
 const addrKey = (s) => JSON.stringify([s.url || "", s.defaultProtocol, s.defaultPort]);
+const formAddr = () => addrKey({ url: $("server").value.trim(), defaultProtocol: $("defaultProtocol").value, defaultPort: Number($("defaultPort").value) });
 
 // Throws if the address is not usable. url stays as typed; baseUrl() resolves it.
 function readConnection() {
@@ -74,36 +104,47 @@ function updateResolved() {
     const c = readConnection();
     $("resolved").textContent = t("connectsTo", baseUrl(c) + c.rpcPath);
     $("webLink").href = webUrl(c);
+    const { protocol, hostname } = new URL(baseUrl(c));
+    $("httpWarning").hidden = !(c.password && protocol === "http:" && !/^(localhost|127\..*|\[::1\])$/.test(hostname));
   } catch (e) {
     $("resolved").textContent = $("server").value.trim() ? e.message : "";
   }
 }
 
 // ---------- connection ----------
-async function ensurePermission(s) {
+// Edge only lets a click ask for the permission, not the check that runs when the page opens.
+async function ensurePermission(s, mayAsk) {
   const origins = [originPattern(s)];
   if (await chrome.permissions.contains({ origins })) return true;
-  return chrome.permissions.request({ origins });
+  return mayAsk && chrome.permissions.request({ origins });
 }
 
-async function connect() {
+let connectRun = 0;
+async function connect(byUser = true) {
+  const run = ++connectRun; // a late answer for an earlier address must not replace a newer one
   let c;
   try { c = readConnection(); } catch (e) { say("connStatus", e.message, "err"); return false; }
-  if (!(await ensurePermission(c))) { say("connStatus", t("permissionDenied"), "err"); return false; }
+  const permitted = await ensurePermission(c, byUser).catch(() => false);
+  if (run !== connectRun) return false;
+  if (!permitted) { say("connStatus", t("permissionDenied"), "err"); return false; }
   await chrome.storage.session.remove("sid").catch(() => {});
+  if (run !== connectRun) return false;
   say("connStatus", t("connecting"));
   try {
     const [session, torrents] = await Promise.all([
       rpc("session-get", { fields: ["version", "download-dir"] }, { ...DEFAULTS, ...c }),
       rpc("torrent-get", { fields: ["downloadDir"] }, { ...DEFAULTS, ...c }).then((r) => r.torrents || []).catch(() => []),
     ]);
+    if (run !== connectRun) return false;
     downloadDir = (session["download-dir"] || "").replace(/\/+$/, "");
     say("connStatus", t("connectedTo", session.version || "").trim(), "ok");
     // The address row is the only part that waits for a successful test before it is saved.
     if (addrKey(c) !== savedAddr) {
-      await save({ url: c.url, defaultProtocol: c.defaultProtocol, defaultPort: c.defaultPort });
-      savedAddr = addrKey(c);
-      $("welcome").hidden = true;
+      if (await save({ url: c.url, defaultProtocol: c.defaultProtocol, defaultPort: c.defaultPort })) {
+        savedAddr = addrKey(c);
+        $("welcome").hidden = true;
+      }
+      if (run !== connectRun) return false;
     }
     $("foldersBox").disabled = false;
     $("rootLabel").textContent = downloadDir ? `: ${downloadDir}` : "";
@@ -112,6 +153,7 @@ async function connect() {
     renderDirs();
     return true;
   } catch (e) {
+    if (run !== connectRun) return false;
     say("connStatus", e.message, "err");
     return false;
   }
@@ -140,6 +182,7 @@ function renderDirs() {
     rm.type = "button";
     rm.textContent = "✕";
     rm.title = t("remove");
+    rm.setAttribute("aria-label", `${t("remove")}: ${span.title}`);
     rm.onclick = () => { dirs = dirs.filter((x) => x !== d); dirsChanged(); };
     li.append(span, defaultButton(document.createElement("button"), d), rm);
     ul.append(li);
@@ -192,22 +235,32 @@ function showSuggestions(paths) {
 
 // ---------- saving (everything but the server address saves as soon as it changes) ----------
 let statusTimer;
+let saving = 0; // writes under way
 async function save(values) {
-  await settingsStore.set(values);
-  say("status", t("saved"), "ok");
   clearTimeout(statusTimer);
+  saving++;
+  try {
+    await settingsStore.set(values);
+  } catch (e) {
+    say("status", t("errSave", e.message), "err");
+    return false;
+  } finally {
+    saving--;
+  }
+  say("status", t("saved"), "ok");
   statusTimer = setTimeout(() => say("status", t("autosaveNote"), "muted"), 1500);
+  return true;
 }
 
-function dirsChanged() {
+async function dirsChanged() {
   renderDirs(); // also drops a default that is no longer in the list
-  save({ allowedDirs: dirs, defaultDir });
   say("dirError", dirs.length ? "" : t("noFoldersAllowed"), "err");
+  if (!(await save({ allowedDirs: dirs, defaultDir }))) loadFolders(); // show what is really stored
 }
 
 const fixPath = (p, d) => { p = (p || "").trim() || d; return p.startsWith("/") ? p : "/" + p; };
 
-// Value to store for a SIMPLE field, or undefined while it is not valid yet.
+// Value to store for a SIMPLE field.
 function fieldValue(k) {
   const el = $(k);
   if (el.type === "checkbox") return el.checked;
@@ -216,34 +269,41 @@ function fieldValue(k) {
   return el.value;
 }
 
-const pending = {};
-function saveField(k, delay = 0) {
+const pending = {}; // field → timer of a save that has not run yet
+function saveField(k) {
   clearTimeout(pending[k]);
-  pending[k] = setTimeout(() => {
-    const v = fieldValue(k);
-    if (v !== undefined) save({ [k]: v });
-  }, delay);
+  delete pending[k];
+  return save({ [k]: fieldValue(k) });
 }
+const flushPending = () => Promise.all(Object.keys(pending).map(saveField));
+window.addEventListener("pagehide", flushPending);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushPending(); });
 for (const k of SIMPLE) {
   const el = $(k);
   el.addEventListener("change", () => saveField(k));
-  if (el.type !== "checkbox" && el.tagName !== "SELECT") el.addEventListener("input", () => saveField(k, 500));
+  if (el.type !== "checkbox" && el.tagName !== "SELECT") el.addEventListener("input", () => {
+    clearTimeout(pending[k]);
+    pending[k] = setTimeout(() => saveField(k), 500);
+  });
 }
 
 // ---------- wiring ----------
-$("connect").onclick = connect;
+$("connect").onclick = () => connect();
 $("form").addEventListener("submit", (e) => e.preventDefault());
 $("addDir").onclick = () => addDir($("newDir").value);
 $("newDir").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addDir($("newDir").value); } });
-for (const id of ["server", "defaultProtocol", "defaultPort", "rpcPath", "webPath"]) $(id).addEventListener("input", updateResolved);
+for (const id of ["server", "defaultProtocol", "defaultPort", "rpcPath", "webPath", "password"]) $(id).addEventListener("input", updateResolved);
 $("server").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); connect(); } });
 
 getSettings().then((s) => {
   fill(s);
-  if (!s.url) {
+  restoreAddress();
+  if (s.url && formAddr() !== savedAddr) {
+    $("foldersBox").disabled = true; // an untested address waits for Test connection
+  } else if (!s.url) {
     $("welcome").hidden = false;
     $("server").focus();
   } else {
-    connect();
+    connect(false);
   }
 });

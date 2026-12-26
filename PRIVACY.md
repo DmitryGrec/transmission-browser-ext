@@ -10,6 +10,8 @@ yourself. It has no server of its own, no analytics, no ads and no tracking.
   (`chrome.storage.sync`), which your browser syncs between your own devices if you have sync turned on.
 - **The last download folders you used**, in local extension storage on this device.
 - **A Transmission session id**, kept only until the browser closes.
+- **The torrent you are adding** (link, page address and `.torrent` content), kept in memory only until the
+  add dialog has opened.
 
 You can delete all of it by removing the extension.
 
@@ -17,11 +19,14 @@ You can delete all of it by removing the extension.
 
 - **To your Transmission server only** (the address you entered): requests to list, start, pause, remove
   and add torrents, including the `.torrent` file or magnet link you chose to add and your server
-  username and password.
+  username and password. If the extension cannot read a `.torrent` file and you press Add anyway, it sends
+  the link itself, so that Transmission can download it. With a plain `http` server address all of this,
+  including the password, travels unencrypted; use `https` outside your home network.
 - **To the website a `.torrent` link points to**: when you click such a link, the extension downloads that
-  file the way the browser would, with that site's own cookies and the page you clicked on as referrer,
-  so that sites which need you to be logged in still work. Those cookies are only read for, and only sent
-  to, that same site, and are not stored.
+  file the way the browser would, with that site's own cookies and a referrer (the page you clicked on
+  if it is on the same site, otherwise only that page's site name), so that sites which need you to be
+  logged in still work. Those cookies are only read for, and only sent
+  to, that same site. They are held in memory only while the file is being downloaded.
 
 Nothing is sent to the extension's author or to any other third party.
 

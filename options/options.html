@@ -41,6 +41,7 @@
             <input id="password" type="password" autocomplete="current-password">
           </label>
         </div>
+        <p id="httpWarning" class="err small" data-i18n="httpPasswordWarning" hidden>With http the password is sent unencrypted. Use https if the server is reachable from outside your home network.</p>
         <div class="buttons"><button type="button" id="connect" data-i18n="testConnection">Test connection</button><span id="connStatus" role="status"></span></div>
         <p class="muted small" data-i18n="savedAfterTest">The server address is saved only after a successful test.</p>
       </fieldset>

@@ -230,6 +230,12 @@
   "connectsTo": {
     "message": "Se connecte à $1"
   },
+  "errSave": {
+    "message": "Échec de l'enregistrement : $1"
+  },
+  "httpPasswordWarning": {
+    "message": "En http, le mot de passe est envoyé en clair. Utilisez https si le serveur est accessible depuis l'extérieur de votre réseau domestique."
+  },
   "permissionDenied": {
     "message": "L'autorisation pour cette adresse n'a pas été accordée"
   },

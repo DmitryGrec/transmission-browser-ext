@@ -11,8 +11,8 @@ const msg = $("#message");
 let settings;
 let filter = "all";
 let torrents = [];
-let timer;
-const confirming = new Set(); // torrent ids with an open delete prompt
+let loaded = false; // `torrents` is the server's answer, not a placeholder while connecting or failing
+const confirming = new Set(); // hashes of torrents with an open delete prompt
 
 // ---------- formatting ----------
 const speed = (n) => tr("perSecond", n > 0 ? bytes(n) : "0 " + tr("byteUnits").split(" ")[1]);
@@ -69,34 +69,37 @@ function render() {
   for (const btn of document.querySelectorAll("#filters button")) {
     const f = btn.dataset.filter;
     btn.classList.toggle("on", f === filter);
+    btn.setAttribute("aria-pressed", String(f === filter));
     btn.querySelector(".n").textContent = torrents.filter(FILTERS[f]).length;
   }
   $("#totDown").textContent = speed(torrents.reduce((a, t) => a + t.rateDownload, 0));
   $("#totUp").textContent = speed(torrents.reduce((a, t) => a + t.rateUpload, 0));
+
+  if (!loaded) return; // keep the "Connecting…" or error message
 
   const shown = torrents.filter(FILTERS[filter]).sort((a, b) => a.queuePosition - b.queuePosition);
   if (!torrents.length) showMessage(tr("noTorrents"));
   else if (!shown.length) showMessage(tr("nothingHere"));
   else hideMessage();
 
-  // Reuse rows by id so open confirmations and hover state survive refreshes.
+  // Reuse rows and move only those whose place changed: detaching a row drops its keyboard focus and
+  // any click in progress. Keyed by hash, because ids change when Transmission restarts.
   const existing = new Map([...list.children].map((li) => [li.dataset.id, li]));
-  const frag = document.createDocumentFragment();
-  for (const t of shown) {
-    const li = existing.get(String(t.id)) || buildRow(t.id);
-    existing.delete(String(t.id));
+  const keep = new Set(shown.map((t) => t.hashString));
+  for (const [id, li] of existing) if (!keep.has(id)) li.remove();
+  shown.forEach((t, i) => {
+    const li = existing.get(t.hashString) || buildRow(t.hashString);
     fillRow(li, t);
-    frag.appendChild(li);
-  }
-  list.replaceChildren(frag);
+    if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null);
+  });
 }
 
 function buildRow(id) {
   const li = tpl.content.firstElementChild.cloneNode(true);
   li.dataset.id = id;
   li.querySelector(".toggle").addEventListener("click", () => {
-    const t = torrents.find((x) => x.id === id);
-    act(t.status === 0 ? "torrent-start" : "torrent-stop", { ids: [id] });
+    const t = torrents.find((x) => x.hashString === id);
+    if (t) act(t.status === 0 ? "torrent-start" : "torrent-stop", { ids: [id] });
   });
   li.querySelector(".remove").addEventListener("click", () => {
     confirming.has(id) ? confirming.delete(id) : confirming.add(id);
@@ -127,9 +130,12 @@ function fillRow(li, t) {
     t.status === 0 ? "" : `↓ ${speed(t.rateDownload)}  ↑ ${speed(t.rateUpload)}`;
   const toggle = li.querySelector(".toggle");
   const paused = t.status === 0;
-  toggle.innerHTML = paused ? "&#9654;" : "&#10074;&#10074;";
+  const icon = paused ? "\u25B6" : "\u275A\u275A";
+  if (toggle.textContent !== icon) toggle.textContent = icon;
   toggle.title = tr(paused ? "start" : "pause");
-  li.querySelector(".confirm").hidden = !confirming.has(t.id);
+  toggle.setAttribute("aria-label", `${toggle.title}: ${t.name}`);
+  li.querySelector(".remove").setAttribute("aria-label", `${tr("remove")}: ${t.name}`);
+  li.querySelector(".confirm").hidden = !confirming.has(t.hashString);
 }
 
 function showMessage(text, isError = false, withSettings = false) {
@@ -148,22 +154,39 @@ function hideMessage() {
 }
 
 // ---------- data ----------
+let latest = 0;
 async function refresh() {
+  const run = ++latest; // an answer overtaken by a newer request is stale: ignore it
   try {
-    torrents = await getTorrents(settings);
+    const answer = await getTorrents(settings);
+    if (run !== latest) return;
+    torrents = answer;
+    loaded = true;
     render();
   } catch (e) {
+    if (run !== latest) return;
     torrents = [];
+    loaded = false;
     list.replaceChildren();
     showMessage(e.message, true, e.kind !== "rpc");
   }
 }
 
+// Failed actions get their own line, which the list refresh does not clear.
+let errorTimer;
+function showActionError(text) {
+  clearTimeout(errorTimer);
+  $("#actionError").textContent = text;
+  $("#actionError").hidden = !text;
+  if (text) errorTimer = setTimeout(() => showActionError(""), 8000);
+}
+
 async function act(method, args) {
+  showActionError("");
   try {
     await rpc(method, args, settings);
   } catch (e) {
-    showMessage(e.message, true);
+    showActionError(e.message);
   }
   await refresh();
   chrome.runtime.sendMessage("refresh-badge").catch(() => {});
@@ -179,7 +202,7 @@ document.querySelectorAll("#filters button").forEach((b) =>
 );
 $("#startAll").onclick = () => act("torrent-start", {});
 $("#stopAll").onclick = () => act("torrent-stop", {});
-$("#openWeb").onclick = () => (settings.url ? chrome.tabs.create({ url: webUrl(settings) }) : chrome.runtime.openOptionsPage());
+$("#openWeb").onclick = () => (settings?.url ? chrome.tabs.create({ url: webUrl(settings) }) : chrome.runtime.openOptionsPage());
 $("#openOptions").onclick = () => chrome.runtime.openOptionsPage();
 
 (async () => {
@@ -187,6 +210,9 @@ $("#openOptions").onclick = () => chrome.runtime.openOptionsPage();
   if (!FILTERS[filter]) filter = "all";
   settings = await getSettings();
   showMessage(tr("connecting"));
-  await refresh();
-  timer = setInterval(refresh, Math.max(1, settings.refreshSeconds) * 1000);
+  // The next poll is planned only after an answer, so a slow server never gets a pile of requests.
+  for (;;) {
+    await refresh();
+    await new Promise((r) => setTimeout(r, Math.max(1, settings.refreshSeconds) * 1000));
+  }
 })();

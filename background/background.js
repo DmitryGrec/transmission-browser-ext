@@ -15,6 +15,7 @@ async function updateBadge() {
   }
   if (!s.badge) {
     await chrome.action.setBadgeText({ text: "" });
+    await chrome.action.setTitle({ title: t("actionTitle") });
     return;
   }
   try {
@@ -22,7 +23,7 @@ async function updateBadge() {
     const downloading = torrents.filter((t) => t.status === 4).length;
     const errors = torrents.some((t) => t.error);
     await chrome.action.setBadgeBackgroundColor({ color: errors ? "#c62828" : "#2e7d32" });
-    await chrome.action.setBadgeText({ text: downloading ? String(downloading) : "" });
+    await chrome.action.setBadgeText({ text: downloading ? String(downloading) : errors ? "!" : "" });
     await chrome.action.setTitle({ title: t("badgeSummary", downloading, torrents.length) });
   } catch (e) {
     await chrome.action.setBadgeBackgroundColor({ color: "#777" });
@@ -34,43 +35,57 @@ async function updateBadge() {
 // ---------- add dialog ----------
 // tabId/frameId: the page the link came from, so the dialog can fetch the file from inside that page
 // (with the site's own session). downloadId: a download Edge already started for this torrent.
-async function openAddDialog({ url, data, referrer, tabId, frameId, downloadId }) {
+// The click was already cancelled on the page, so this must end in a dialog whenever possible.
+async function openAddDialog({ url, data, referrer, tabId, frameId, downloadId, incognito }) {
   const key = "add-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-  await chrome.storage.session.set({
-    [key]: {
-      url,
-      data: data || null,
-      referrer: referrer || "",
-      tabId: tabId ?? null,
-      frameId: frameId ?? 0,
-      downloadId: downloadId ?? null,
-    },
-  });
+  const job = {
+    url,
+    data: data || null,
+    referrer: referrer || "",
+    tabId: tabId ?? null,
+    frameId: frameId ?? 0,
+    downloadId: downloadId ?? null,
+    incognito: !!incognito,
+  };
+  try {
+    await chrome.storage.session.set({ [key]: job });
+  } catch {
+    // Session storage is small (10 MB, 1 MB before Chromium 112): let the dialog fetch the file itself.
+    await chrome.storage.session.set({ [key]: { ...job, data: null } });
+  }
   let left, top;
   try {
     const w = await chrome.windows.getLastFocused();
     left = Math.round(w.left + (w.width - 600) / 2);
     top = Math.round(w.top + 80);
   } catch {}
-  const win = await chrome.windows.create({
+  const options = {
     url: chrome.runtime.getURL(`add/add.html?key=${key}`),
     type: "popup",
     width: 600,
     height: url.startsWith("magnet:") ? 400 : 640,
-    left,
-    top,
     focused: true,
-  });
+  };
+  // Edge refuses a position that leaves most of the window off-screen; then let it choose one.
+  const win = await chrome.windows.create({ ...options, left, top }).catch(() => chrome.windows.create(options));
   if (downloadId != null && win) await chrome.storage.session.set({ ["win-" + win.id]: downloadId }).catch(() => {});
 }
 
-// Dialog closed with its window's ✕: bring Edge's download UI back for that download.
+// Dialog closed, maybe with its window's ✕: drop the header rule it may have left behind (add.js uses
+// the window id as rule id) and bring Edge's download UI back for its download. Once the dialog has read
+// the torrent ("read-" key), Edge's copy goes too, as with Cancel; an unread one stays for the user.
 chrome.windows.onRemoved.addListener(async (winId) => {
-  const k = "win-" + winId;
-  const id = (await chrome.storage.session.get(k).catch(() => ({})))[k];
-  if (id == null) return;
-  await chrome.storage.session.remove(k).catch(() => {});
-  restoreDownloadUi(id);
+  chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [winId] }).catch(() => {});
+  const win = "win-" + winId;
+  const read = "read-" + winId;
+  const ids = await chrome.storage.session.get([win, read]).catch(() => ({}));
+  await chrome.storage.session.remove([win, read]).catch(() => {});
+  if (ids[read] != null) {
+    // Both fail harmlessly when the dialog has already deleted it.
+    await chrome.downloads.removeFile(ids[read]).catch(() => {});
+    await chrome.downloads.erase({ id: ids[read] }).catch(() => {});
+  }
+  if (ids[win] != null) restoreDownloadUi(ids[win]);
 });
 
 async function setupMenu() {
@@ -89,19 +104,21 @@ async function setupMenu() {
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "add-link" && info.linkUrl) {
-    openAddDialog({ url: info.linkUrl, referrer: info.pageUrl, tabId: tab && tab.id, frameId: info.frameId });
+    openAddDialog({ url: info.linkUrl, referrer: info.pageUrl, tabId: tab && tab.id, frameId: info.frameId, incognito: tab && tab.incognito });
   }
 });
 
-// Downloads don't say which tab started them; find the tab showing the referring page.
-async function tabForReferrer(referrer) {
+// Downloads don't say which tab started them; find the tab showing the referring page. Only in the same
+// profile: an InPrivate download must not be fetched again with the normal profile's cookies.
+async function tabForReferrer(referrer, incognito) {
+  const sameProfile = (t) => t.incognito === !!incognito;
   try {
     if (referrer) {
-      const exact = (await chrome.tabs.query({})).find((t) => t.url === referrer);
+      const exact = (await chrome.tabs.query({})).find((t) => t.url === referrer && sameProfile(t));
       if (exact) return exact.id;
     }
     const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (active && referrer && active.url && new URL(active.url).origin === new URL(referrer).origin) return active.id;
+    if (active && sameProfile(active) && referrer && active.url && new URL(active.url).origin === new URL(referrer).origin) return active.id;
   } catch {}
   return null;
 }
@@ -120,13 +137,18 @@ const UI_ALARM = "restore-download-ui";
 async function hiddenDownloads() {
   try { return (await chrome.storage.session.get({ hiddenDownloads: [] })).hiddenDownloads; } catch { return []; }
 }
-async function hideDownloadUi(id) {
+// Two downloads can start together: run read-modify-write updates of session storage one at a time.
+let queue = Promise.resolve();
+const locked = (fn) => (queue = queue.then(fn, fn));
+
+const hideDownloadUi = (id) => locked(async () => {
   try { await chrome.downloads.setUiOptions({ enabled: false }); } catch { return; }
   const ids = await hiddenDownloads();
   await chrome.storage.session.set({ hiddenDownloads: [...ids, id] }).catch(() => {});
   chrome.alarms.create(UI_ALARM, { delayInMinutes: 3 });
-}
-async function restoreDownloadUi(id) {
+});
+// force: show the UI even while other downloads are still being handled.
+const restoreDownloadUi = (id, force = false) => locked(async () => {
   let ids = [];
   if (id != null) {
     ids = (await hiddenDownloads()).filter((x) => x !== id);
@@ -134,10 +156,10 @@ async function restoreDownloadUi(id) {
   } else {
     await chrome.storage.session.remove("hiddenDownloads").catch(() => {});
   }
-  if (ids.length) return;
-  chrome.alarms.clear(UI_ALARM);
+  if (ids.length && !force) return;
+  if (!ids.length) chrome.alarms.clear(UI_ALARM);
   try { await chrome.downloads.setUiOptions({ enabled: true }); } catch {}
-}
+});
 chrome.downloads.onErased.addListener(async (id) => {
   if ((await hiddenDownloads()).includes(id)) restoreDownloadUi(id);
 });
@@ -146,25 +168,70 @@ chrome.downloads.onErased.addListener(async (id) => {
 // when the downloads manager initializes later): only a download that is running and started just
 // now is a new one.
 const FRESH_MS = 60_000;
-const isFresh = (item) =>
-  item.state === "in_progress" && !(Date.now() - Date.parse(item.startTime) > FRESH_MS);
+const isRecent = (item) => !(Date.now() - Date.parse(item.startTime) > FRESH_MS);
 
-chrome.downloads.onCreated.addListener(async (item) => {
+// True the first time it is asked about a download, so each one opens a single dialog.
+const claimDownload = (id) => locked(async () => {
+  const { caughtDownloads } = await chrome.storage.session.get({ caughtDownloads: [] });
+  if (caughtDownloads.includes(id)) return false;
+  await chrome.storage.session.set({ caughtDownloads: [...caughtDownloads, id].slice(-50) });
+  return true;
+});
+
+chrome.downloads.onCreated.addListener((item) => {
+  if (item.state === "in_progress") catchDownload(item);
+});
+// The file name often comes later: links like download.php?id=123 may be sent as a generic
+// application/octet-stream and only the Content-Disposition name says .torrent.
+chrome.downloads.onChanged.addListener(async (delta) => {
+  if (!/\.torrent$/i.test((delta.filename && delta.filename.current) || "")) return;
+  const [item] = await chrome.downloads.search({ id: delta.id });
+  if (item && item.state !== "interrupted") catchDownload(item);
+});
+
+async function catchDownload(item) {
+  if (bypassed(item.url) || bypassed(item.finalUrl)) {
+    // Remember it by id: the worker may be suspended, losing `bypass`, before the file name arrives.
+    await claimDownload(item.id);
+    return;
+  }
   if (!looksLikeTorrent(item) || item.byExtensionId === chrome.runtime.id) return;
-  if (!isFresh(item)) return;
-  if (bypassed(item.url) || bypassed(item.finalUrl)) return;
+  if (!isRecent(item)) return;
   if (!/^https?:/i.test(item.finalUrl || item.url)) return;
   if (!(await getSettings()).interceptDownloads) return;
+  if (!(await claimDownload(item.id))) return;
   await hideDownloadUi(item.id);
   // Let Edge finish this download: its request carried the site's full session (cookies, Referer,
   // POST form data, ...), which a second request from the extension often can't reproduce. The add
   // dialog reads the finished file and then deletes it.
   const url = item.finalUrl || item.url;
-  openAddDialog({ url, referrer: item.referrer, downloadId: item.id, tabId: await tabForReferrer(item.referrer) });
-});
+  try {
+    await openAddDialog({
+      url,
+      referrer: item.referrer,
+      downloadId: item.id,
+      tabId: await tabForReferrer(item.referrer, item.incognito),
+      incognito: item.incognito,
+    });
+  } catch {
+    restoreDownloadUi(item.id); // no dialog: leave the download to Edge
+  }
+}
 
 // ---------- lifecycle ----------
+// Settings hold the server password: keep them out of reach of content scripts, which share a process
+// with web pages. Not available for these areas in every version, hence the guards.
+for (const area of ["sync", "local"]) {
+  try { chrome.storage[area].setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })?.catch(() => {}); } catch {}
+}
+
+async function clearHeaderRules() {
+  const rules = await chrome.declarativeNetRequest.getSessionRules();
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: rules.map((r) => r.id) });
+}
+
 function init() {
+  clearHeaderRules().catch(() => {}); // rules hold site cookies; none may outlive its dialog
   restoreDownloadUi(); // never leave Edge's download UI hidden across restarts
   chrome.alarms.create(ALARM, { periodInMinutes: 1 });
   setupMenu();
@@ -190,12 +257,16 @@ chrome.storage.onChanged.addListener(async (c, area) => {
 });
 // Messages also come from content scripts, which run on any page: check what they send.
 const linkUrl = (u) => typeof u === "string" && u.length < 65536 && /^(magnet:|https?:\/\/)/i.test(u);
-const MAX_TORRENT_B64 = 16 * 1024 * 1024;
-chrome.runtime.onMessage.addListener((msg, sender) => {
+const MAX_TORRENT_B64 = 9 * 1024 * 1024; // must fit in chrome.storage.session
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) return;
   if (msg === "refresh-badge") updateBadge();
   else if (!msg || typeof msg !== "object") return;
-  else if (msg.type === "show-download-ui") restoreDownloadUi(msg.id);
+  else if (msg.type === "show-download-ui") restoreDownloadUi(msg.id, true);
+  else if (msg.type === "intercept-clicks") {
+    getSettings().then((s) => sendResponse(s.interceptClicks), () => sendResponse(true));
+    return true; // answered asynchronously
+  }
   else if (msg.type === "bypass" && linkUrl(msg.url)) {
     const now = Date.now();
     for (const [u, until] of bypass) if (until <= now) bypass.delete(u);
@@ -205,9 +276,10 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     openAddDialog({
       url: msg.url,
       data: msg.data,
-      referrer: msg.referrer || sender.url,
+      referrer: sender.url, // not from the message: the page's process could make one up
       tabId: sender.tab && sender.tab.id,
       frameId: sender.frameId,
+      incognito: sender.tab && sender.tab.incognito,
     });
   }
 });

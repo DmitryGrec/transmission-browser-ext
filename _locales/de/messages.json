@@ -230,6 +230,12 @@
   "connectsTo": {
     "message": "Verbindet mit $1"
   },
+  "errSave": {
+    "message": "Speichern fehlgeschlagen: $1"
+  },
+  "httpPasswordWarning": {
+    "message": "Über http wird das Passwort unverschlüsselt übertragen. Verwende https, wenn der Server von außerhalb deines Heimnetzes erreichbar ist."
+  },
   "permissionDenied": {
     "message": "Die Berechtigung für diese Adresse wurde nicht erteilt"
   },

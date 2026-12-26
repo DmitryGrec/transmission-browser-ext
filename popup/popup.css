@@ -29,7 +29,7 @@ header { display: flex; justify-content: space-between; align-items: center; pad
 #filters { display: flex; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 #filters button { border: none; padding: 2px 8px; border-radius: 12px; color: var(--muted); font-size: 12px; }
 #filters button.on { background: var(--accent); color: var(--bg); }
-#filters .n { opacity: .8; }
+#actionError { padding: 6px 10px; color: var(--error); border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 #message { padding: 18px 14px; color: var(--muted); text-align: center; }
 #message.error { color: var(--error); }
 #message button { margin-top: 8px; }

@@ -230,6 +230,12 @@
   "connectsTo": {
     "message": "Connects to $1"
   },
+  "errSave": {
+    "message": "Couldn't save: $1"
+  },
+  "httpPasswordWarning": {
+    "message": "With http the password is sent unencrypted. Use https if the server is reachable from outside your home network."
+  },
   "permissionDenied": {
     "message": "Permission for this address was not granted"
   },

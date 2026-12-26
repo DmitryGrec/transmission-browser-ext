@@ -38,6 +38,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 #dirList li button { padding: 0 8px; border: none; }
 #dirList li.empty { background: none; color: var(--muted); font-family: inherit; padding-left: 0; }
 .addRow { display: flex; align-items: stretch; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.addRow:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 .addRow .prefix { padding: 6px 2px 6px 8px; color: var(--muted); font-family: Consolas, ui-monospace, monospace; font-size: 13px; white-space: nowrap; max-width: 50%; overflow: hidden; text-overflow: ellipsis; direction: rtl; align-self: center; }
 .addRow input { flex: 1; border: none !important; outline: none; font-family: Consolas, ui-monospace, monospace; }
 .addRow button { border: none; border-left: 1px solid var(--line); border-radius: 0; }

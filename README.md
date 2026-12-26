@@ -38,11 +38,11 @@ To update after changing files: `edge://extensions` → **Reload** on the extens
 - Total download/upload speed, start all / pause all, link to the web interface.
 - Filters: All, Active, Downloading, Seeding, Paused (with counts).
 - Each torrent: name, progress bar, status (peers, ETA, ratio, errors) and speeds.
-- ▶ / ❚❚ starts or pauses a torrent. ✕ asks: **Remove** (keep the files) or **Remove + delete data**.
+- ▶ / ❚❚ starts or pauses a torrent. ✕ asks: **Remove** (keep the files) or **Delete files** (remove the torrent and its data).
 - Refreshes every 3 seconds while open.
 
-**Toolbar badge**: number of downloading torrents (red if any torrent has an error, "!" if the server
-can't be reached). Can be turned off in options.
+**Toolbar badge**: number of downloading torrents (red if any torrent has an error, with "!" when
+nothing is downloading; grey "!" if the server can't be reached). Can be turned off in options.
 
 **Adding torrents**
 - Click a `.torrent` or `magnet:` link: an "Add torrent" window opens with name, size, tracker, comment,

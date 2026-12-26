@@ -43,7 +43,8 @@ Entry points (all wired in `manifest.json`):
 - `background.js`: module service worker. Toolbar badge (refreshed by a 1-minute alarm and on any
   `chrome.storage.sync` change), the "Add to Transmission…" link context menu (only on `*.torrent` URLs, via
   `targetUrlPatterns`), and catching
-  `.torrent` downloads via `chrome.downloads.onCreated`. It lets Edge finish the download and passes its
+  `.torrent` downloads via `chrome.downloads.onCreated`, and `onChanged` for files whose `.torrent` name is only
+  known later (`claimDownload()` makes sure each download opens one dialog). It lets Edge finish the download and passes its
   `downloadId` (plus the referring tab) to the add dialog, which deletes the file once done. Meanwhile
   Edge's download bubble is hidden with `chrome.downloads.setUiOptions` (`downloads.ui` permission).
   That setting affects every download, so it is restored when the download is erased, when the dialog
@@ -94,12 +95,14 @@ Shared modules:
   3. a `fetch-torrent` message to `content.js` in the source tab/frame, which fetches same-origin with the
      page's session;
   4. a fetch from the extension, with `addHeaderRule()` adding a temporary `declarativeNetRequest` session
-     rule that sets `cookie`/`referer` for that host only.
+     rule that sets `cookie`/`referer` for that exact origin only. Its id is the dialog's window id, so
+     `background.js` can remove it when the window closes.
 
   If all of these fail, the dialog shows where Edge saved the file and offers a file picker, "Download in
   browser" and a link to turn on file access. Pressing Add sends the URL instead (`filename` rather than
   `metainfo`), so Transmission fetches it itself. Edge's copy is deleted (`discardDownload()`) after the
-  torrent is read, added or cancelled.
+  torrent is added or cancelled, not when it is read, in case adding fails. If the window is closed with
+  its ✕, `background.js` deletes the copy, but only when the dialog had read the torrent (`read-<windowId>`).
 - **RPC session handshake**: Transmission answers 409 with `X-Transmission-Session-Id`. `rpc()` caches it in
   `chrome.storage.session` (`sid`) and retries once. Errors are `RpcError` with a `kind`
   (`config | auth | network | rpc | http`); the UI uses `kind` to decide whether to offer an
@@ -118,9 +121,12 @@ folder handling.
 - Settings: add new ones to `DEFAULTS` in `rpc.js`. Simple form fields are autosaved through the `SIMPLE`
   list and `fieldValue()` in `options.js`.
 - Other storage keys outside `DEFAULTS`: `recentSubdirs` (local, the last folders used, the first one is
-  preselected unless the `defaultDir` setting names an allowed folder; `null` means "last used"); `sid` and `add-*` job keys (session).
-- Popup/dialog → background messages: the string `"refresh-badge"`, and objects `{type: "bypass"}` and
-  `{type: "add-torrent"}`.
+  preselected unless the `defaultDir` setting names an allowed folder; `null` means "last used"); `sid`, `add-*` job keys, and `win-*`/`read-*` download ids per dialog window (session).
+- Messages to the background: the string `"refresh-badge"`, and objects `{type: "bypass"}`,
+  `{type: "add-torrent"}`, `{type: "show-download-ui"}` and `{type: "intercept-clicks"}` (answers the setting).
+- Content scripts cannot read settings: `background.js` limits `storage.sync`/`local` to trusted contexts,
+  because they hold the server password.
+- Popup rows and RPC `ids` use `hashString`; numeric ids change when Transmission restarts.
 - Torrent status codes: 0 paused, 1–2 verify, 3 queued, 4 downloading, 5–6 seeding.
 - UI text: never hard-code it. Add the key to `_locales/en/messages.json` (the `default_locale` and
   fallback) and to every other locale (`ru`, `de`, `es`, `pt_BR`, `zh_CN`, `fr`), keeping the same `$1`…

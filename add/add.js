@@ -20,39 +20,57 @@ function fact(label, value) {
 
 // Downloads the .torrent the way the page would: with the site's cookies and the page as Referer.
 // Extension requests normally go out without them (Edge treats them as third-party), which makes
-// many trackers answer 403, so a temporary header rule adds them for this one host.
+// many trackers answer 403, so a temporary header rule adds them, for this exact origin only: after a
+// redirect to a subdomain or to plain http the cookies must not go along.
 async function addHeaderRule(url, referrer) {
-  const host = new URL(url).hostname;
+  const { origin } = new URL(url);
+  if (job.incognito) return () => {}; // this dialog only sees the normal profile's cookies
   let cookie = "";
   try {
     const list = await chrome.cookies.getAll({ url });
     cookie = list.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {}
   const requestHeaders = [];
-  if (referrer && /^https?:/i.test(referrer)) requestHeaders.push({ header: "referer", operation: "set", value: referrer });
+  const referer = refererFor(origin, referrer);
+  if (referer) requestHeaders.push({ header: "referer", operation: "set", value: referer });
   if (cookie) requestHeaders.push({ header: "cookie", operation: "set", value: cookie });
   if (!requestHeaders.length) return () => {};
-  const id = 100000 + Math.floor(Math.random() * 900000);
+  // The window id as rule id lets the background worker remove the rule if this window closes first.
+  const { id } = await chrome.windows.getCurrent();
   await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [id],
     addRules: [{
       id,
       priority: 1,
       action: { type: "modifyHeaders", requestHeaders },
-      condition: { requestDomains: [host], initiatorDomains: [chrome.runtime.id], resourceTypes: ["xmlhttprequest", "other"] },
+      condition: { urlFilter: `|${origin}/`, initiatorDomains: [chrome.runtime.id], resourceTypes: ["xmlhttprequest", "other"] },
     }],
   }).catch(() => {});
   return () => chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] }).catch(() => {});
+}
+
+// What a browser sends by default: the page address on the same origin, else only its origin, and
+// nothing from https to http.
+function refererFor(origin, referrer) {
+  let r;
+  try { r = new URL(referrer); } catch { return ""; }
+  if (!/^https?:$/.test(r.protocol)) return "";
+  if (r.origin === origin) return r.origin + r.pathname + r.search;
+  return r.protocol === "https:" && origin.startsWith("http:") ? "" : r.origin + "/";
 }
 
 async function loadTorrentBytes(url, referrer) {
   const removeRule = await addHeaderRule(url, referrer);
   try {
     // fetch() rejects with the browser's own English text ("Failed to fetch"), so replace it.
-    const res = await fetch(url, { credentials: "include", cache: "no-store" }).catch(() => {
-      throw new Error(t("errSiteUnreachable"));
-    });
+    const unreachable = () => { throw new Error(t("errSiteUnreachable")); };
+    const res = await fetch(url, {
+      credentials: job.incognito ? "omit" : "include",
+      cache: "no-store",
+      signal: AbortSignal.timeout(20_000),
+    }).catch(unreachable);
     if (!res.ok) throw new Error(t("errSiteRefused", res.status));
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const buf = new Uint8Array(await res.arrayBuffer().catch(unreachable));
     if (buf[0] !== 0x64) throw new Error(t("errSiteNotTorrent"));
     return buf;
   } finally {
@@ -143,12 +161,18 @@ async function discardDownload(id) {
   await chrome.downloads.erase({ id }).catch(() => {});
 }
 
+// Lets the background worker delete Edge's copy when this window is closed with its ✕.
+async function markRead() {
+  if (job.downloadId == null) return;
+  const { id } = await chrome.windows.getCurrent();
+  await chrome.storage.session.set({ ["read-" + id]: job.downloadId });
+}
+
 async function readDownload(id) {
   $("loading").textContent = t("waitingDownload");
   const item = await waitForDownload(id);
   const buf = await readLocalFile(item.filename);
   if (!isTorrent(buf)) throw new Error(t("errFileNotTorrent"));
-  await discardDownload(id);
   return buf;
 }
 
@@ -165,6 +189,7 @@ async function fetchInTab(job) {
 
 // Tries, in order: bytes the page already sent, the file Edge downloaded, a fetch from inside the
 // page, and finally a fetch from the extension with the site's cookies and Referer added.
+// Edge's copy stays until the torrent is added (or cancelled), in case adding it fails.
 async function loadTorrent(job) {
   if (job.data) return fromBase64(job.data);
   let firstError = null;
@@ -172,11 +197,9 @@ async function loadTorrent(job) {
     try { return await readDownload(job.downloadId); } catch (e) { firstError = e; }
   }
   const fromPage = await fetchInTab(job);
-  if (isTorrent(fromPage)) { discardDownload(job.downloadId); return fromPage; }
+  if (isTorrent(fromPage)) return fromPage;
   try {
-    const buf = await loadTorrentBytes(job.url, job.referrer);
-    discardDownload(job.downloadId);
-    return buf;
+    return await loadTorrentBytes(job.url, job.referrer);
   } catch (e) {
     throw firstError || e;
   }
@@ -189,33 +212,39 @@ async function offerDownloadedFile(id) {
     $("savedAs").textContent = t("savedAs", item.filename);
     $("savedAs").hidden = false;
     $("openNormally").hidden = true;
+    return true;
   } catch (e) {
     say(e.message, "err");
+    return false;
   }
 }
 
 async function downloadInBrowser(url, referrer) {
+  $("openNormally").disabled = true;
   const removeRule = await addHeaderRule(url, referrer);
   try {
+    // This dialog handles the file; tell the download catcher not to open another one for it.
+    await chrome.runtime.sendMessage({ type: "bypass", url }).catch(() => {});
     job.downloadId = await chrome.downloads.download({ url, saveAs: false });
     say(t("downloading"));
     if (await fileAccess()) {
       showTorrent(await readDownload(job.downloadId));
-      say("");
-    } else {
-      await offerDownloadedFile(job.downloadId);
-      say("");
+      clearStatus();
+    } else if (await offerDownloadedFile(job.downloadId)) {
+      clearStatus();
     }
   } catch (e) {
     say(e.message, "err");
   } finally {
-    setTimeout(removeRule, 30000);
+    removeRule();
+    $("openNormally").disabled = false;
   }
 }
 
 function showTorrent(raw) {
   meta = parseTorrent(raw);
   metainfo = toBase64(raw);
+  markRead().catch(() => {});
   $("facts").replaceChildren();
   $("files").replaceChildren();
   $("title").textContent = meta.name;
@@ -230,10 +259,11 @@ function showTorrent(raw) {
   fact(t("factPrivate"), meta.private ? t("yes") : "");
   $("fallback").hidden = true;
   showFiles(meta.files);
+  if (dirsLoaded) checkFree(); // the size is known now
 }
 
 function showFiles(files) {
-  if (files.length < 2) { $("filesBox").hidden = true; return; }
+  if (!files.length) { $("filesBox").hidden = true; return; }
   $("filesBox").hidden = false;
   const ul = $("files");
   files.forEach((f, i) => {
@@ -259,31 +289,72 @@ function updateSelection() {
   $("selSize").textContent = t("selection", on.length, boxes.length, bytes(size));
   $("allFiles").checked = on.length === boxes.length;
   $("allFiles").indeterminate = on.length > 0 && on.length < boxes.length;
-  $("add").disabled = on.length === 0 || (!!baseDir && !allowed.length);
+  updateAdd();
+}
+
+// The only place that enables or disables Add.
+function updateAdd() {
+  const boxes = [...$("files").querySelectorAll("input")];
+  $("add").disabled = submitting || !dirsLoaded || (boxes.length > 0 && !boxes.some((b) => b.checked));
 }
 
 let baseDir = "";
 let allowed = []; // allowed subfolders ("" = download-dir itself)
+let dirsLoaded = false; // the server answered and at least one folder is allowed
+let submitting = false;
+let settingsChanged = false; // while submitting; applied if adding fails
 
 function joinBase(sub) {
   return sub ? baseDir.replace(/\/+$/, "") + "/" + sub : baseDir;
 }
 
 function needSetup(text) {
-  say(text, "err");
-  const b = document.createElement("button");
-  b.type = "button";
-  b.textContent = t("openSettings");
-  b.onclick = () => chrome.runtime.openOptionsPage();
-  $("status").append(b);
-  $("add").disabled = true;
+  // Already shown: keep the button. Clicking it can focus the window, which reconnects and gets here
+  // in the middle of that click; a replaced button would never receive it.
+  if (!$("status").querySelector("button") || $("status").firstChild.data !== text) {
+    say(text, "err");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = t("openSettings");
+    b.onclick = () => chrome.runtime.openOptionsPage();
+    $("status").append(b);
+  }
+  connectFailed = true;
+  updateAdd();
 }
 
-async function loadDirs() {
-  const [session, stored] = await Promise.all([
-    rpc("session-get", { fields: ["download-dir"] }, settings),
-    chrome.storage.local.get({ recentSubdirs: [] }),
-  ]);
+// Asks the server for its folders. Runs again when the settings change or the user comes back to the
+// window, so the dialog recovers once the server is set up or reachable.
+let connectRun = 0;
+let connectFailed = false; // the status line shows a connection error
+async function connect() {
+  const run = ++connectRun;
+  dirsLoaded = false;
+  updateAdd();
+  settings = await getSettings();
+  if (run !== connectRun) return;
+  if (!isConfigured(settings)) return needSetup(t("setupFirst"));
+  try {
+    const session = await rpc("session-get", { fields: ["download-dir"] }, settings);
+    const { recentSubdirs } = await chrome.storage.local.get({ recentSubdirs: [] });
+    if (run !== connectRun) return;
+    loadDirs(session, recentSubdirs);
+  } catch (e) {
+    if (run !== connectRun) return;
+    if (["config", "auth", "network", "http"].includes(e.kind)) return needSetup(e.message);
+    say(e.message, "err");
+    connectFailed = true;
+  }
+}
+
+// Ends a "Downloading…" message; without a server, its error message has to come back.
+function clearStatus() {
+  say("");
+  if (!dirsLoaded) connect();
+}
+
+function loadDirs(session, recentSubdirs) {
+  const chosen = $("dir").options.length ? $("dir").value : undefined; // keep the choice on a reload
   baseDir = session["download-dir"] || "";
   if (!baseDir) throw new Error(t("errNoDownloadDir"));
   allowed = [];
@@ -301,27 +372,36 @@ async function loadDirs() {
   if (typeof settings.defaultDir === "string") {
     try { preferred = cleanSubdir(settings.defaultDir); } catch {}
   }
-  if (!allowed.includes(preferred)) preferred = stored.recentSubdirs.find((d) => allowed.includes(d));
+  if (!allowed.includes(preferred)) preferred = recentSubdirs.find((d) => allowed.includes(d));
+  if (allowed.includes(chosen)) preferred = chosen;
   if (preferred !== undefined) $("dir").value = preferred;
+  dirsLoaded = true;
+  if (connectFailed) say("");
+  connectFailed = false;
+  updateAdd();
   checkFree();
 }
 
+let freeRun = 0;
 async function checkFree() {
+  const run = ++freeRun; // only the latest folder's answer counts
   const sub = $("dir").value;
   // A subfolder that doesn't exist yet has no free-space answer, so fall back to download-dir.
   for (const path of sub ? [joinBase(sub), baseDir] : [baseDir]) {
     try {
       const r = await rpc("free-space", { path }, settings);
+      if (run !== freeRun) return;
       const low = meta.totalSize && r["size-bytes"] < meta.totalSize;
       $("free").textContent = t(low ? "freeSpaceLow" : "freeSpace", bytes(r["size-bytes"]));
       return;
     } catch {}
   }
-  $("free").textContent = "";
+  if (run === freeRun) $("free").textContent = "";
 }
 
 async function submit(ev) {
   ev.preventDefault();
+  if (submitting || !dirsLoaded) return;
   const sub = $("dir").value;
   if (!allowed.includes(sub)) return say(t("dirNotAllowed"), "err");
   const args = { "download-dir": joinBase(sub), paused: !$("start").checked };
@@ -331,14 +411,15 @@ async function submit(ev) {
   const unwanted = boxes.filter((b) => !b.checked).map((b) => Number(b.dataset.i));
   if (unwanted.length) args["files-unwanted"] = unwanted;
 
-  $("add").disabled = true;
+  submitting = true;
+  updateAdd();
   say(t("adding"));
   try {
     const r = await rpc("torrent-add", args, settings);
-    const { recentSubdirs = [] } = await chrome.storage.local.get({ recentSubdirs: [] });
+    // The Start choice is for this torrent only; its default is a synced setting (options page).
+    const { recentSubdirs } = await chrome.storage.local.get({ recentSubdirs: [] });
     await chrome.storage.local.set({
       recentSubdirs: [sub, ...recentSubdirs.filter((d) => d !== sub)].slice(0, 8),
-      startAdded: $("start").checked,
     });
     chrome.runtime.sendMessage("refresh-badge").catch(() => {});
     discardDownload(job.downloadId); // the .torrent Edge saved is no longer needed
@@ -347,7 +428,12 @@ async function submit(ev) {
     setTimeout(() => window.close(), 1200);
   } catch (e) {
     say(e.message, "err");
-    $("add").disabled = false;
+    submitting = false;
+    updateAdd();
+    if (settingsChanged) {
+      settingsChanged = false;
+      connect();
+    }
   }
 }
 
@@ -384,6 +470,7 @@ async function submit(ev) {
     try { $("title").textContent = decodeURIComponent(last) || t("torrentFallbackName"); } catch { $("title").textContent = last || t("torrentFallbackName"); }
     $("fallbackMsg").textContent = e.message + ".";
     $("fallback").hidden = false;
+    $("openNormally").hidden = job.incognito; // it would download with the normal profile
     $("openNormally").onclick = () => downloadInBrowser(job.url, job.referrer);
     if (!(await fileAccess())) {
       $("fileAccessHint").hidden = false;
@@ -395,7 +482,7 @@ async function submit(ev) {
       if (!f) return;
       try {
         showTorrent(new Uint8Array(await f.arrayBuffer()));
-        say("");
+        clearStatus();
       } catch (err) {
         say(err.message, "err");
       }
@@ -405,14 +492,13 @@ async function submit(ev) {
   $("loading").hidden = true;
   $("details").hidden = false;
   $("form").hidden = false;
-  if (!isConfigured(settings)) return needSetup(t("setupFirst"));
-  try {
-    await loadDirs();
-  } catch (e) {
-    if (e.kind === "config" || e.kind === "auth" || e.kind === "network") return needSetup(e.message);
-    say(e.message, "err");
-    $("add").disabled = true;
-    return;
-  }
-  $("dir").focus();
+  const CONNECTION = ["url", "defaultProtocol", "defaultPort", "rpcPath", "username", "password", "allowedDirs", "defaultDir"];
+  chrome.storage.onChanged.addListener((c, area) => {
+    if (area !== "sync" || !CONNECTION.some((k) => k in c)) return;
+    if (submitting) settingsChanged = true;
+    else connect();
+  });
+  window.addEventListener("focus", () => { if (!dirsLoaded && !submitting) connect(); });
+  await connect();
+  if (dirsLoaded) $("dir").focus();
 })();

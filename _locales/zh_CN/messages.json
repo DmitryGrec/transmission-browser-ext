@@ -230,6 +230,12 @@
   "connectsTo": {
     "message": "连接到 $1"
   },
+  "errSave": {
+    "message": "无法保存：$1"
+  },
+  "httpPasswordWarning": {
+    "message": "使用 http 时，密码以未加密方式发送。如果可从家庭网络之外访问服务器，请使用 https。"
+  },
   "permissionDenied": {
     "message": "未授予此地址的权限"
   },
